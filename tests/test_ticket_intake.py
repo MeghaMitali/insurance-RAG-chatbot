@@ -5,25 +5,53 @@ from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import main
-from models import ChatMessage, Conversation, SupportTicket, TicketIntake
+from fastapi import HTTPException
+
+from models import (
+    ChatMessage,
+    Conversation,
+    ConversationOwnership,
+    SupportTicket,
+    TicketIntake,
+    User,
+)
 
 
 class FakeSession:
     def __init__(self) -> None:
         self.conversation = Conversation(id=str(uuid4()), title="Test conversation")
+        self.conversations = {self.conversation.id: self.conversation}
+        self.user = User(
+            id=str(uuid4()),
+            name="Test User",
+            email="test@example.com",
+            password_hash="unused",
+        )
+        self.ownership = ConversationOwnership(
+            conversation_id=self.conversation.id,
+            user_id=self.user.id,
+        )
+        self.ownerships = {self.conversation.id: self.ownership}
         self.pending_intake: TicketIntake | None = None
         self.ticket: SupportTicket | None = None
         self.messages: list[ChatMessage] = []
+        self.refreshed: object | None = None
 
     def get(self, model: type, key: str) -> object | None:
-        if model is Conversation and key == self.conversation.id:
-            return self.conversation
+        if model is Conversation:
+            return self.conversations.get(key)
+        if model is ConversationOwnership:
+            return self.ownerships.get(key)
         if model is TicketIntake and self.pending_intake is not None:
             return self.pending_intake
         return None
 
     def add(self, instance: object) -> None:
-        if isinstance(instance, TicketIntake):
+        if isinstance(instance, Conversation):
+            self.conversations[instance.id] = instance
+        elif isinstance(instance, ConversationOwnership):
+            self.ownerships[instance.conversation_id] = instance
+        elif isinstance(instance, TicketIntake):
             self.pending_intake = instance
         elif isinstance(instance, SupportTicket):
             self.ticket = instance
@@ -35,14 +63,17 @@ class FakeSession:
             self.pending_intake = None
 
     def flush(self) -> None:
-        assert self.ticket is not None
-        self.ticket.id = self.ticket.id or str(uuid4())
-        self.ticket.ticket_number = (
-            self.ticket.ticket_number or f"TCK-{uuid4().hex[:8].upper()}"
-        )
+        if self.ticket is not None:
+            self.ticket.id = self.ticket.id or str(uuid4())
+            self.ticket.ticket_number = (
+                self.ticket.ticket_number or f"TCK-{uuid4().hex[:8].upper()}"
+            )
 
     def commit(self) -> None:
         pass
+
+    def refresh(self, instance: object) -> None:
+        self.refreshed = instance
 
 class TicketIntakeTests(unittest.TestCase):
     def test_description_creates_ticket_and_returns_number_in_chat(self) -> None:
@@ -59,6 +90,7 @@ class TicketIntakeTests(unittest.TestCase):
                     conversation_id=conversation_id,
                 ),
                 db,
+                db.user,
             )
             response = main.chat(
                 main.ChatRequest(
@@ -66,6 +98,7 @@ class TicketIntakeTests(unittest.TestCase):
                     conversation_id=conversation_id,
                 ),
                 db,
+                db.user,
             )
 
         self.assertEqual(prompt.answer, "Please describe the issue.")
@@ -76,6 +109,55 @@ class TicketIntakeTests(unittest.TestCase):
         self.assertEqual(response.ticket_number, db.ticket.ticket_number)
         self.assertIn(db.ticket.ticket_number, response.answer)
         self.assertEqual(db.messages[-1].content, response.answer)
+
+    def test_new_conversation_is_owned_by_authenticated_user(self) -> None:
+        db = FakeSession()
+        with patch.object(main, "get_answer", return_value={"answer": "Answer", "sources": []}):
+            response = main.chat(
+                main.ChatRequest(question="What does my policy cover?"),
+                db,
+                db.user,
+            )
+
+        ownership = db.ownerships[str(response.conversation_id)]
+        self.assertEqual(ownership.user_id, db.user.id)
+
+    def test_user_cannot_read_another_users_conversation(self) -> None:
+        db = FakeSession()
+        other_user = User(
+            id=str(uuid4()),
+            name="Other User",
+            email="other@example.com",
+            password_hash="unused",
+        )
+
+        with self.assertRaises(HTTPException) as raised:
+            main.get_conversation(UUID(db.conversation.id), db, other_user)
+
+        self.assertEqual(raised.exception.status_code, 404)
+
+    def test_user_cannot_append_to_another_users_conversation(self) -> None:
+        db = FakeSession()
+        other_user = User(
+            id=str(uuid4()),
+            name="Other User",
+            email="other@example.com",
+            password_hash="unused",
+        )
+        before = len(db.messages)
+
+        with self.assertRaises(HTTPException) as raised:
+            main.chat(
+                main.ChatRequest(
+                    question="Read this conversation",
+                    conversation_id=UUID(db.conversation.id),
+                ),
+                db,
+                other_user,
+            )
+
+        self.assertEqual(raised.exception.status_code, 404)
+        self.assertEqual(len(db.messages), before)
 
 
 if __name__ == "__main__":

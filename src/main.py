@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from contextlib import asynccontextmanager
 from datetime import datetime
 from decimal import Decimal
@@ -12,15 +13,24 @@ from uuid import UUID, uuid4
 
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException, Query, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Response, status
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from auth import CurrentSession, CurrentUser, hash_password, issue_session, verify_password
 from database import Base, engine, get_db
-from models import ChatMessage, Conversation, PaymentStatus, SupportTicket, TicketIntake
+from models import (
+    ChatMessage,
+    Conversation,
+    ConversationOwnership,
+    PaymentStatus,
+    SupportTicket,
+    TicketIntake,
+    User,
+)
 from service import (
     ask_for_issue_description,
     get_answer,
@@ -50,8 +60,57 @@ app.add_middleware(
     allow_origins=allowed_origins,
     allow_credentials=False,
     allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
-    allow_headers=["Content-Type"],
+    allow_headers=["Authorization", "Content-Type"],
 )
+
+
+class SignupRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=8, max_length=128)
+
+    @field_validator("name")
+    @classmethod
+    def normalize_name(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Name must not be empty.")
+        return normalized
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, value: str) -> str:
+        normalized = value.strip().casefold()
+        if re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", normalized) is None:
+            raise ValueError("Enter a valid email address.")
+        return normalized
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=1, max_length=128)
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, value: str) -> str:
+        normalized = value.strip().casefold()
+        if re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", normalized) is None:
+            raise ValueError("Enter a valid email address.")
+        return normalized
+
+
+class UserResponse(BaseModel):
+    id: UUID
+    name: str
+    email: str
+    created_at: datetime
+
+
+class AuthTokenResponse(BaseModel):
+    access_token: str
+    token_type: Literal["bearer"] = "bearer"
+    expires_at: datetime
+    user: UserResponse
 
 
 class ChatRequest(BaseModel):
@@ -79,6 +138,13 @@ class ConversationResponse(BaseModel):
     id: UUID
     title: str
     messages: list[ChatMessageResponse]
+    created_at: datetime
+    updated_at: datetime
+
+
+class ConversationSummary(BaseModel):
+    id: UUID
+    title: str
     created_at: datetime
     updated_at: datetime
 
@@ -160,6 +226,75 @@ def _payment_response(payment: PaymentStatus) -> PaymentResponse:
     )
 
 
+def _user_response(user: User) -> UserResponse:
+    return UserResponse(
+        id=UUID(user.id),
+        name=user.name,
+        email=user.email,
+        created_at=user.created_at,
+    )
+
+
+def _get_owned_conversation(
+    db: Session,
+    conversation_id: str,
+    user_id: str,
+) -> Conversation | None:
+    conversation = db.get(Conversation, conversation_id)
+    if conversation is None:
+        return None
+    ownership = db.get(ConversationOwnership, conversation_id)
+    if ownership is None or ownership.user_id != user_id:
+        return None
+    return conversation
+
+
+@app.post("/signup", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
+def signup(payload: SignupRequest, db: DbSession) -> UserResponse:
+    user = User(
+        name=payload.name,
+        email=payload.email,
+        password_hash=hash_password(payload.password),
+    )
+    db.add(user)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="An account already exists for this email.") from exc
+    db.refresh(user)
+    return _user_response(user)
+
+
+@app.post("/login", response_model=AuthTokenResponse)
+def login(payload: LoginRequest, db: DbSession) -> AuthTokenResponse:
+    user = db.scalar(select(User).where(User.email == payload.email))
+    if user is None or not verify_password(payload.password, user.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect email or password.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    token, expires_at = issue_session(db, user.id)
+    return AuthTokenResponse(
+        access_token=token,
+        expires_at=expires_at,
+        user=_user_response(user),
+    )
+
+
+@app.get("/me", response_model=UserResponse)
+def get_me(current_user: CurrentUser) -> UserResponse:
+    return _user_response(current_user)
+
+
+@app.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
+def logout(user_session: CurrentSession, db: DbSession) -> Response:
+    db.delete(user_session)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
 @app.get("/health")
 def health(db: DbSession) -> dict[str, str]:
     try:
@@ -171,15 +306,26 @@ def health(db: DbSession) -> dict[str, str]:
 
 
 @app.post("/chat", response_model=ChatResponse)
-def chat(request: ChatRequest, db: DbSession) -> ChatResponse:
+def chat(request: ChatRequest, db: DbSession, current_user: CurrentUser) -> ChatResponse:
     requested_id = str(request.conversation_id) if request.conversation_id else None
-    conversation = db.get(Conversation, requested_id) if requested_id else None
+    conversation = (
+        _get_owned_conversation(db, requested_id, current_user.id)
+        if requested_id
+        else None
+    )
+    if requested_id and conversation is None and db.get(Conversation, requested_id) is not None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
     if conversation is None:
         conversation = Conversation(
             id=requested_id or str(uuid4()),
             title=request.question.strip()[:200] or "New conversation",
         )
         db.add(conversation)
+        db.flush()
+        db.add(ConversationOwnership(
+            conversation_id=conversation.id,
+            user_id=current_user.id,
+        ))
         db.commit()
         db.refresh(conversation)
 
@@ -247,9 +393,38 @@ def chat(request: ChatRequest, db: DbSession) -> ChatResponse:
     )
 
 
+@app.get("/conversations", response_model=list[ConversationSummary])
+def list_conversations(
+    db: DbSession,
+    current_user: CurrentUser,
+) -> list[ConversationSummary]:
+    statement = (
+        select(Conversation)
+        .join(
+            ConversationOwnership,
+            ConversationOwnership.conversation_id == Conversation.id,
+        )
+        .where(ConversationOwnership.user_id == current_user.id)
+        .order_by(Conversation.updated_at.desc())
+    )
+    return [
+        ConversationSummary(
+            id=UUID(conversation.id),
+            title=conversation.title,
+            created_at=conversation.created_at,
+            updated_at=conversation.updated_at,
+        )
+        for conversation in db.scalars(statement)
+    ]
+
+
 @app.get("/conversations/{conversation_id}", response_model=ConversationResponse)
-def get_conversation(conversation_id: UUID, db: DbSession) -> ConversationResponse:
-    conversation = db.get(Conversation, str(conversation_id))
+def get_conversation(
+    conversation_id: UUID,
+    db: DbSession,
+    current_user: CurrentUser,
+) -> ConversationResponse:
+    conversation = _get_owned_conversation(db, str(conversation_id), current_user.id)
     if conversation is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
     return ConversationResponse(
