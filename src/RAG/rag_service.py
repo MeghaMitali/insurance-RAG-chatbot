@@ -86,7 +86,7 @@ def hybrid_search(
     if final_k < 1 or candidate_k < 1 or final_k > candidate_k:
         raise ValueError("Require 1 <= final_k <= candidate_k.")
 
-    bm25, vectorstore, reranker = _load_retrievers()
+    bm25, vectorstore, reranker, _ = _load_retrievers()
     started = perf_counter()
     keyword_hits = bm25.invoke(question)[:candidate_k]
     logger.info("Keyword retrieval completed in %.2fs", perf_counter() - started)

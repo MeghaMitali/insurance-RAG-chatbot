@@ -1,0 +1,82 @@
+from __future__ import annotations
+
+import unittest
+from unittest.mock import patch
+from uuid import UUID, uuid4
+
+import main
+from models import ChatMessage, Conversation, SupportTicket, TicketIntake
+
+
+class FakeSession:
+    def __init__(self) -> None:
+        self.conversation = Conversation(id=str(uuid4()), title="Test conversation")
+        self.pending_intake: TicketIntake | None = None
+        self.ticket: SupportTicket | None = None
+        self.messages: list[ChatMessage] = []
+
+    def get(self, model: type, key: str) -> object | None:
+        if model is Conversation and key == self.conversation.id:
+            return self.conversation
+        if model is TicketIntake and self.pending_intake is not None:
+            return self.pending_intake
+        return None
+
+    def add(self, instance: object) -> None:
+        if isinstance(instance, TicketIntake):
+            self.pending_intake = instance
+        elif isinstance(instance, SupportTicket):
+            self.ticket = instance
+        elif isinstance(instance, ChatMessage):
+            self.messages.append(instance)
+
+    def delete(self, instance: object) -> None:
+        if instance is self.pending_intake:
+            self.pending_intake = None
+
+    def flush(self) -> None:
+        assert self.ticket is not None
+        self.ticket.id = self.ticket.id or str(uuid4())
+        self.ticket.ticket_number = (
+            self.ticket.ticket_number or f"TCK-{uuid4().hex[:8].upper()}"
+        )
+
+    def commit(self) -> None:
+        pass
+
+class TicketIntakeTests(unittest.TestCase):
+    def test_description_creates_ticket_and_returns_number_in_chat(self) -> None:
+        db = FakeSession()
+        conversation_id = UUID(db.conversation.id)
+        with patch.object(
+            main, "ask_for_issue_description", return_value="Please describe the issue."
+        ), patch.object(
+            main, "get_answer", side_effect=AssertionError("RAG should not run")
+        ):
+            prompt = main.chat(
+                main.ChatRequest(
+                    question="I want to raise an issue",
+                    conversation_id=conversation_id,
+                ),
+                db,
+            )
+            response = main.chat(
+                main.ChatRequest(
+                    question="My claim has been delayed for two weeks",
+                    conversation_id=conversation_id,
+                ),
+                db,
+            )
+
+        self.assertEqual(prompt.answer, "Please describe the issue.")
+        self.assertIsNone(prompt.ticket_number)
+        self.assertIsNotNone(db.ticket)
+        self.assertIsNone(db.pending_intake)
+        self.assertEqual(db.ticket.details, "My claim has been delayed for two weeks")
+        self.assertEqual(response.ticket_number, db.ticket.ticket_number)
+        self.assertIn(db.ticket.ticket_number, response.answer)
+        self.assertEqual(db.messages[-1].content, response.answer)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -20,8 +20,13 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from database import Base, engine, get_db
-from models import ChatMessage, Conversation, PaymentStatus, SupportTicket
-from service import get_answer
+from models import ChatMessage, Conversation, PaymentStatus, SupportTicket, TicketIntake
+from service import (
+    ask_for_issue_description,
+    get_answer,
+    is_ticket_cancellation,
+    is_ticket_request,
+)
 
 load_dotenv()
 logger = logging.getLogger(__name__)
@@ -59,6 +64,7 @@ class ChatResponse(BaseModel):
     conversation_id: UUID
     answer: str
     sources: list[dict] = Field(default_factory=list)
+    ticket_number: str | None = None
 
 
 class ChatMessageResponse(BaseModel):
@@ -186,16 +192,45 @@ def chat(request: ChatRequest, db: DbSession) -> ChatResponse:
     db.commit()
 
     try:
-        rag_result = get_answer(request.question)
+        ticket_number = None
+        sources = []
+        pending_intake = db.get(TicketIntake, conversation.id)
+        if pending_intake is not None:
+            if is_ticket_cancellation(request.question):
+                db.delete(pending_intake)
+                answer = "Okay, I canceled the support ticket request."
+            else:
+                details = request.question.strip()
+                subject = details.splitlines()[0][:200].strip()
+                ticket = SupportTicket(
+                    conversation_id=conversation.id,
+                    subject=subject if len(subject) >= 3 else "Support request",
+                    category="Other",
+                    details=details,
+                    status="open",
+                )
+                db.add(ticket)
+                db.flush()
+                ticket_number = ticket.ticket_number
+                db.delete(pending_intake)
+                answer = (
+                    f"I've created your support ticket {ticket_number}. "
+                    "Our support team can review the issue details you shared."
+                )
+        elif is_ticket_request(request.question):
+            answer = ask_for_issue_description()
+            db.add(TicketIntake(conversation_id=conversation.id))
+        else:
+            rag_result = get_answer(request.question)
+            answer = str(rag_result.get("answer", ""))
+            sources = rag_result.get("sources", [])
     except Exception as exc:
-        logger.exception("RAG request failed for conversation %s", conversation.id)
+        logger.exception("Chat request failed for conversation %s", conversation.id)
         raise HTTPException(
             status_code=502,
-            detail="The assistant could not generate a response. Your message was saved; please retry.",
+            detail="The assistant could not process your message. Your message was saved; please retry.",
         ) from exc
 
-    answer = str(rag_result.get("answer", ""))
-    sources = rag_result.get("sources", [])
     db.add(ChatMessage(
         conversation_id=conversation.id,
         role="assistant",
@@ -208,6 +243,7 @@ def chat(request: ChatRequest, db: DbSession) -> ChatResponse:
         conversation_id=UUID(conversation.id),
         answer=answer,
         sources=sources,
+        ticket_number=ticket_number,
     )
 
 
