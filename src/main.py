@@ -8,6 +8,7 @@ import re
 from contextlib import asynccontextmanager
 from datetime import datetime
 from decimal import Decimal
+from pathlib import Path
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
@@ -15,6 +16,7 @@ from uuid import UUID, uuid4
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Query, Response, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -528,3 +530,8 @@ def update_payment(payment_id: UUID, payload: PaymentUpdate, db: DbSession) -> P
     db.commit()
     db.refresh(payment)
     return _payment_response(payment)
+
+
+frontend_dist = Path(__file__).resolve().parents[1] / "dist"
+if frontend_dist.is_dir():
+    app.mount("/", StaticFiles(directory=frontend_dist, html=True), name="frontend")

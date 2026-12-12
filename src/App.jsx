@@ -13,7 +13,7 @@ const initialPolicies = [
   { id: 'POL-248552', type: 'Life insurance', name: 'Term Life · 20 years', icon: HeartPulse, coverage: '$250,000', premium: '$42.75', due: 'Dec 02, 2026', status: 'Active', tint: 'peach' },
 ]
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8000'
 
 function toTicketView(ticket) {
   return {

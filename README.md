@@ -41,6 +41,16 @@ The API docs are available at `http://localhost:8000/docs`; `GET /health` checks
 
 From the `frontend` directory, run `npm run dev`. The React app calls `http://localhost:8000` by default. To use a different API origin, define `VITE_API_BASE_URL` in the frontend environment.
 
+## Run the combined Docker app
+
+The EC2 Compose build uses the authenticated frontend in the sibling `frontend` directory and the API in `backend`. Keep both directories beside each other. From `backend`:
+
+```sh
+docker compose --env-file .env.ec2 -f compose.ec2.yaml up -d --build
+```
+
+The frontend is built to use the same origin as the API. For local testing, open `http://127.0.0.1:8000`; on EC2, put a TLS reverse proxy in front of the app before allowing public access.
+
 ## Persisted API data
 
 - `POST /signup` creates a user account; `POST /login` returns a bearer token; `POST /logout` revokes the current token. Send the token as `Authorization: Bearer <token>` to authenticated endpoints.
