@@ -43,13 +43,15 @@ From the `frontend` directory, run `npm run dev`. The React app calls `http://lo
 
 ## Persisted API data
 
-- `POST /chat` accepts `{ "question": "...", "conversation_id": "optional UUID" }`, runs the hybrid RAG retriever and LLM, persists user and assistant messages, and returns the conversation ID, answer, and source citations.
-- `GET /conversations/{conversation_id}` restores saved messages and citations.
+- `POST /signup` creates a user account; `POST /login` returns a bearer token; `POST /logout` revokes the current token. Send the token as `Authorization: Bearer <token>` to authenticated endpoints.
+- `POST /chat` requires authentication, accepts `{ "question": "...", "conversation_id": "optional UUID" }`, persists user and assistant messages, and returns the conversation ID, answer, and source citations. Each conversation is associated with its authenticated user.
+- `GET /conversations` lists only the authenticated user's conversations. `GET /conversations/{conversation_id}` restores messages only when the conversation belongs to that user.
+- If a customer explicitly asks to raise an issue or ticket in chat, the assistant asks for its description; the next message creates a support ticket and returns its ticket number in the chat response. The pending intake state is stored in the `ticket_intakes` table.
 - `POST /tickets`, `GET /tickets`, and `PATCH /tickets/{ticket_id}` create/list tickets and update their status.
 - `POST /payments`, `GET /payments`, and `PATCH /payments/{payment_id}` create/list payment status records and update a status.
 
-The React chat stores its conversation ID in local storage and sends it with later turns. Ticket submissions and the overview payment status read the FastAPI endpoints.
+The React app stores its bearer token and the active conversation ID per user in local storage. Conversations created before ownership was added have no owner and are intentionally excluded from authenticated conversation history.
 
 ## Prototype security boundary
 
-These routes currently have no user authentication or authorization. Anyone who can reach the API can read/update all tickets and payment statuses and can request chat responses. Do not expose this prototype to the public internet or use real customer/payment data until authentication, ownership checks, rate limits, HTTPS, and trusted payment-provider webhook verification are implemented. Payment status must be updated by a trusted server integration in production, not accepted from an arbitrary browser.
+Conversation and chat endpoints require backend-verified bearer sessions and enforce conversation ownership. Ticket and payment endpoints are still unauthenticated and expose shared records; do not expose this prototype publicly or use real customer/payment data until those endpoints have authentication and ownership checks, rate limits are added, HTTPS is enabled, and payment updates are restricted to a trusted server integration. For production, prefer an HttpOnly secure cookie or an identity provider such as Cognito over storing bearer tokens in browser local storage.
