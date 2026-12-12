@@ -6,11 +6,10 @@ import logging
 import os
 import re
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
-
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Query, Response, status
@@ -40,25 +39,44 @@ from service import (
 
 load_dotenv()
 logger = logging.getLogger(__name__)
+PASSWORD_ITERATIONS = 600_000
+SESSION_LIFETIME = timedelta(days=7)
+EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     # create_all is suitable for the first prototype; use Alembic migrations later.
     Base.metadata.create_all(bind=engine)
+    conversation_columns = {
+        column["name"] for column in inspect(engine).get_columns("conversations")
+    }
+    if "user_id" not in conversation_columns:
+        with engine.begin() as connection:
+            connection.execute(text(
+                "ALTER TABLE conversations ADD COLUMN user_id VARCHAR(36) "
+                "REFERENCES users(id) ON DELETE CASCADE"
+            ))
+            connection.execute(text(
+                "CREATE INDEX IF NOT EXISTS ix_conversations_user_id "
+                "ON conversations (user_id)"
+            ))
     yield
 
 
 app = FastAPI(title="Insurance RAG Chat API", version="1.0.0", lifespan=lifespan)
 allowed_origins = [
     origin.strip()
-    for origin in os.getenv("FRONTEND_ORIGINS", "http://localhost:5173").split(",")
+    for origin in os.getenv(
+        "FRONTEND_ORIGINS",
+        "http://localhost:5173,http://localhost:5174",
+    ).split(",")
     if origin.strip()
 ]
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
-    allow_credentials=False,
+    allow_credentials=True,
     allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )
@@ -200,6 +218,78 @@ class PaymentResponse(BaseModel):
 DbSession = Annotated[Session, Depends(get_db)]
 
 
+def _normalize_email(email: str) -> str:
+    normalized = email.strip().lower()
+    if not EMAIL_PATTERN.fullmatch(normalized):
+        raise HTTPException(status_code=422, detail="Enter a valid email address")
+    return normalized
+
+
+def _hash_password(password: str, salt: bytes | None = None) -> str:
+    password_salt = salt or secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), password_salt, PASSWORD_ITERATIONS
+    )
+    return f"pbkdf2_sha256${PASSWORD_ITERATIONS}${password_salt.hex()}${digest.hex()}"
+
+
+def _verify_password(password: str, encoded_hash: str) -> bool:
+    try:
+        algorithm, iterations, salt_hex, expected_hex = encoded_hash.split("$")
+        if algorithm != "pbkdf2_sha256":
+            return False
+        actual = _hash_password(password, bytes.fromhex(salt_hex)).split("$")[-1]
+        return int(iterations) == PASSWORD_ITERATIONS and hmac.compare_digest(actual, expected_hex)
+    except (ValueError, TypeError):
+        return False
+
+
+def _new_session(db: Session, user: User) -> tuple[str, datetime]:
+    token = secrets.token_urlsafe(32)
+    expires_at = datetime.now(timezone.utc) + SESSION_LIFETIME
+    db.add(LoginSession(
+        user_id=user.id,
+        token_hash=hashlib.sha256(token.encode("utf-8")).hexdigest(),
+        expires_at=expires_at,
+    ))
+    return token, expires_at
+
+
+def _unauthorized() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Authentication required",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def get_current_user(
+    db: DbSession,
+    authorization: Annotated[str | None, Header()] = None,
+) -> User:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise _unauthorized()
+    token = authorization.removeprefix("Bearer ").strip()
+    if not token:
+        raise _unauthorized()
+
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    login_session = db.scalar(
+        select(LoginSession).where(LoginSession.token_hash == token_hash)
+    )
+    if login_session is None:
+        raise _unauthorized()
+    expires_at = login_session.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if expires_at <= datetime.now(timezone.utc):
+        raise _unauthorized()
+    return login_session.user
+
+
+CurrentUser = Annotated[User, Depends(get_current_user)]
+
+
 def _ticket_response(ticket: SupportTicket) -> TicketResponse:
     return TicketResponse(
         id=UUID(ticket.id),
@@ -318,6 +408,7 @@ def chat(request: ChatRequest, db: DbSession, current_user: CurrentUser) -> Chat
     if conversation is None:
         conversation = Conversation(
             id=requested_id or str(uuid4()),
+            user_id=user.id,
             title=request.question.strip()[:200] or "New conversation",
         )
         db.add(conversation)

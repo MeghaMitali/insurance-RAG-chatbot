@@ -16,7 +16,7 @@ Keep the existing `OPENAI_API_KEY` in `src/.env` and add/update these non-secret
 
 ```dotenv
 DATABASE_URL=postgresql+psycopg://postgres:local_dev_password@localhost:5432/insurance_rag
-FRONTEND_ORIGINS=http://localhost:5173
+FRONTEND_ORIGINS=http://localhost:5173,http://localhost:5174
 ```
 
 `src/.env.example` is a template. Never commit `src/.env` or paste API keys into source control or chat.
@@ -43,6 +43,11 @@ From the `frontend` directory, run `npm run dev`. The React app calls `http://lo
 
 ## Persisted API data
 
+- `POST /signup` accepts `{ "name": "...", "email": "...", "password": "..." }` and creates an account. Passwords are stored as salted PBKDF2 hashes.
+- `POST /login` accepts `{ "email": "...", "password": "..." }` and returns `access_token`, `token_type`, `expires_at`, and a user profile. The server stores only a hash of the revocable session token; sessions expire after seven days.
+- `POST /logout` revokes the current bearer session. `GET /me` returns the authenticated user profile.
+- `POST /chat` requires an `Authorization: Bearer <token>` header and accepts `{ "question": "...", "conversation_id": "optional UUID" }`. Conversations are associated with the authenticated user.
+- `GET /conversations` lists only the authenticated user's conversations. `GET /conversations/{conversation_id}` restores messages only when the conversation belongs to that user.
 - `POST /signup` creates a user account; `POST /login` returns a bearer token; `POST /logout` revokes the current token. Send the token as `Authorization: Bearer <token>` to authenticated endpoints.
 - `POST /chat` requires authentication, accepts `{ "question": "...", "conversation_id": "optional UUID" }`, persists user and assistant messages, and returns the conversation ID, answer, and source citations. Each conversation is associated with its authenticated user.
 - `GET /conversations` lists only the authenticated user's conversations. `GET /conversations/{conversation_id}` restores messages only when the conversation belongs to that user.
@@ -50,8 +55,10 @@ From the `frontend` directory, run `npm run dev`. The React app calls `http://lo
 - `POST /tickets`, `GET /tickets`, and `PATCH /tickets/{ticket_id}` create/list tickets and update their status.
 - `POST /payments`, `GET /payments`, and `PATCH /payments/{payment_id}` create/list payment status records and update a status.
 
+The React app stores its access token and non-secret user profile in local storage; it does not store the submitted password. Conversation IDs are stored separately per user. Use HTTPS in deployment to protect bearer tokens in transit.
 The React app stores its bearer token and the active conversation ID per user in local storage. Conversations created before ownership was added have no owner and are intentionally excluded from authenticated conversation history.
 
 ## Prototype security boundary
 
+Chat and conversation history require authentication and enforce conversation ownership. Ticket and payment routes are still not scoped to authenticated users, and payment status can still be changed through API routes. Do not use real customer/payment data or expose the prototype publicly until those routes have ownership checks, rate limits, HTTPS, and trusted payment-provider webhook verification. Payment status must be updated by a trusted server integration in production, not accepted from an arbitrary browser.
 Conversation and chat endpoints require backend-verified bearer sessions and enforce conversation ownership. Ticket and payment endpoints are still unauthenticated and expose shared records; do not expose this prototype publicly or use real customer/payment data until those endpoints have authentication and ownership checks, rate limits are added, HTTPS is enabled, and payment updates are restricted to a trusted server integration. For production, prefer an HttpOnly secure cookie or an identity provider such as Cognito over storing bearer tokens in browser local storage.
