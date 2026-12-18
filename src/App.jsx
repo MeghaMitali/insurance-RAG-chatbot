@@ -22,9 +22,18 @@ function authHeaders(token) {
   return { Authorization: `Bearer ${token}` }
 }
 
+function apiErrorMessage(detail, fallback) {
+  if (typeof detail === 'string') return detail
+  if (Array.isArray(detail)) {
+    const messages = detail.map((item) => item?.msg).filter(Boolean)
+    if (messages.length) return messages.join(' ')
+  }
+  return fallback
+}
+
 async function responseError(response, fallback) {
   const payload = await response.json().catch(() => ({}))
-  return new Error(payload.detail || fallback)
+  return new Error(apiErrorMessage(payload.detail, fallback))
 }
 
 function getStoredUser() {
@@ -217,21 +226,25 @@ function App() {
     setChatText('')
     setChatSending(true)
     setChatError('')
-    const conversationId = chatConversationId || crypto.randomUUID()
-    localStorage.setItem(conversationStorageKey, conversationId)
     try {
       const response = await fetch(`${API_BASE_URL}/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...authHeaders(accessToken) },
-        body: JSON.stringify({ question: message, conversation_id: conversationId }),
+        body: JSON.stringify({ question: message, conversation_id: chatConversationId || null }),
       })
       const payload = await response.json()
-      if (!response.ok) throw new Error(payload.detail || 'The assistant could not answer right now.')
+      if (!response.ok) {
+        throw new Error(apiErrorMessage(payload.detail, 'The assistant could not answer right now.'))
+      }
       setChatConversationId(payload.conversation_id)
-      localStorage.setItem(conversationStorageKey, payload.conversation_id)
       setChatMessages((current) => [...current, { from: 'agent', text: payload.answer, sources: payload.sources || [] }])
+      try {
+        localStorage.setItem(conversationStorageKey, payload.conversation_id)
+      } catch (storageError) {
+        console.error('Could not save the conversation ID in this browser.', storageError)
+        setChatError('Reply received, but this browser could not save the conversation history.')
+      }
     } catch (error) {
-      setChatConversationId(conversationId)
       setChatError(error.message || 'Could not reach the assistant. Check that the backend and database are running.')
     } finally {
       setChatSending(false)
