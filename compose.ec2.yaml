@@ -9,7 +9,11 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env.ec2}
       OPENAI_API_KEY: ${OPENAI_API_KEY:?Set OPENAI_API_KEY in .env.ec2}
-      FRONTEND_ORIGINS: ""
+      FRONTEND_ORIGINS: ${FRONTEND_ORIGINS:-}
+      LANGSMITH_TRACING: ${LANGSMITH_TRACING:-false}
+      LANGSMITH_PROJECT: ${LANGSMITH_PROJECT:-insurance-rag-prod}
+      LANGSMITH_API_KEY: ${LANGSMITH_API_KEY:?Set LANGSMITH_API_KEY in .env.ec2}
+      LANGSMITH_ENDPOINT: ${LANGSMITH_ENDPOINT}
     volumes:
       - model-cache:/app/model-cache
     depends_on:

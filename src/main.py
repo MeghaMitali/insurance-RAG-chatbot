@@ -9,19 +9,21 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Annotated, Literal
+from time import perf_counter
+from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Query, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from auth import CurrentSession, CurrentUser, hash_password, issue_session, verify_password
+from chat_guardrails import citations_are_valid
 from database import Base, engine, get_db
 from models import (
     ChatMessage,
@@ -29,14 +31,22 @@ from models import (
     ConversationOwnership,
     PaymentStatus,
     SupportTicket,
+    TicketConfirmation,
     TicketIntake,
     User,
 )
 from service import (
+    answer_general_question,
     ask_for_issue_description,
+    extract_ticket_number,
     get_answer,
     is_ticket_cancellation,
+    is_ticket_confirmation,
+    is_personal_claim_or_payment_status_request,
+    is_social_message,
+    is_underspecified_personal_coverage_question,
     is_ticket_request,
+    route_intent,
 )
 
 load_dotenv()
@@ -121,6 +131,27 @@ class ChatRequest(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
     conversation_id: UUID | None = None
 
+    @field_validator("question", mode="before")
+    @classmethod
+    def normalize_question(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            normalized = value.strip()
+            if not normalized:
+                raise ValueError("Question must not be empty.")
+            return normalized
+        return value
+
+
+class ChatSource(BaseModel):
+    id: str = Field(pattern=r"^S[1-9]\d*$")
+    filename: str = Field(min_length=1)
+    page: int | None = Field(default=None, ge=1)
+
+
+class RagChatResult(BaseModel):
+    answer: str = Field(min_length=1)
+    sources: list[ChatSource] = Field(default_factory=list)
+    status: Literal["ANSWER", "ABSTAIN"]
 
 
 class ChatResponse(BaseModel):
@@ -304,13 +335,14 @@ def health(db: DbSession) -> dict[str, str]:
     try:
         db.execute(text("SELECT 1"))
     except SQLAlchemyError as exc:
-        logger.exception("Database health check failed")
+        logger.error("Database health check failed error_type=%s", type(exc).__name__)
         raise HTTPException(status_code=503, detail="Database is unavailable") from exc
     return {"status": "ok", "database": "connected"}
 
 
 @app.post("/chat", response_model=ChatResponse)
 def chat(request: ChatRequest, db: DbSession, current_user: CurrentUser) -> ChatResponse:
+    started = perf_counter()
     requested_id = str(request.conversation_id) if request.conversation_id else None
     conversation = (
         _get_owned_conversation(db, requested_id, current_user.id)
@@ -341,45 +373,195 @@ def chat(request: ChatRequest, db: DbSession, current_user: CurrentUser) -> Chat
     ))
     db.commit()
 
-    try:
-        ticket_number = None
-        sources = []
-        pending_intake = db.get(TicketIntake, conversation.id)
-        if pending_intake is not None:
-            if is_ticket_cancellation(request.question):
-                db.delete(pending_intake)
-                answer = "Okay, I canceled the support ticket request."
-            else:
-                details = request.question.strip()
-                subject = details.splitlines()[0][:200].strip()
-                ticket = SupportTicket(
-                    conversation_id=conversation.id,
-                    subject=subject if len(subject) >= 3 else "Support request",
-                    category="Other",
-                    details=details,
-                    status="open",
-                )
-                db.add(ticket)
-                db.flush()
-                ticket_number = ticket.ticket_number
-                db.delete(pending_intake)
-                answer = (
-                    f"I've created your support ticket {ticket_number}. "
-                    "Our support team can review the issue details you shared."
-                )
-        elif is_ticket_request(request.question):
-            answer = ask_for_issue_description()
-            db.add(TicketIntake(conversation_id=conversation.id))
+    ticket_number = None
+    sources = []
+    category = "ticket_cancelled"
+    pending_intake = db.get(TicketIntake, conversation.id)
+    intent = route_intent(request.question)
+    if pending_intake is not None:
+        pending_confirmation = db.get(TicketConfirmation, conversation.id)
+        if is_ticket_cancellation(request.question):
+            if pending_confirmation is not None:
+                db.delete(pending_confirmation)
+            db.delete(pending_intake)
+            answer = "Okay, I canceled the support ticket request."
+        elif pending_confirmation is None:
+            db.add(TicketConfirmation(
+                conversation_id=conversation.id,
+                details=request.question,
+            ))
+            answer = (
+                "I have your issue details. Would you like me to submit a support ticket? "
+                "Reply 'confirm' to submit it or 'cancel' to discard it."
+            )
+            category = "ticket_confirmation_requested"
+        elif is_ticket_confirmation(request.question):
+            details = pending_confirmation.details
+            subject = details.splitlines()[0][:200].strip()
+            ticket = SupportTicket(
+                conversation_id=conversation.id,
+                subject=subject if len(subject) >= 3 else "Support request",
+                category="Other",
+                details=details,
+                status="open",
+            )
+            db.add(ticket)
+            db.flush()
+            ticket_number = ticket.ticket_number
+            db.delete(pending_confirmation)
+            db.delete(pending_intake)
+            answer = (
+                f"I've created your support ticket {ticket_number}. "
+                "Our support team can review the issue details you shared."
+            )
+            category = "ticket_created"
         else:
+            answer = (
+                "I haven't submitted the ticket. Reply 'confirm' to submit it or 'cancel' "
+                "to discard it. To change the details, cancel and start a new request."
+            )
+    elif is_ticket_request(request.question):
+        try:
+            answer = ask_for_issue_description()
+        except Exception as exc:
+            logger.error(
+                "Chat generation failed category=provider_error error_type=%s "
+                "elapsed_seconds=%.3f",
+                type(exc).__name__,
+                perf_counter() - started,
+            )
+            raise HTTPException(
+                status_code=502,
+                detail="The assistant could not process your message. Your message was saved; please retry.",
+            ) from exc
+        db.add(TicketIntake(conversation_id=conversation.id))
+        category = "ticket_intake"
+    elif intent == "TICKET_LOOKUP":
+        requested_ticket_number = extract_ticket_number(request.question)
+        ticket_query = (
+            select(SupportTicket)
+            .join(
+                ConversationOwnership,
+                ConversationOwnership.conversation_id == SupportTicket.conversation_id,
+            )
+            .where(ConversationOwnership.user_id == current_user.id)
+        )
+        if requested_ticket_number is not None:
+            ticket_query = ticket_query.where(
+                SupportTicket.ticket_number == requested_ticket_number
+            )
+        else:
+            ticket_query = (
+                ticket_query
+                .where(SupportTicket.conversation_id == conversation.id)
+                .order_by(SupportTicket.created_at.desc())
+                .limit(1)
+            )
+        ticket = db.scalar(ticket_query)
+        if ticket is None:
+            if requested_ticket_number is None:
+                answer = (
+                    "I couldn't find a support ticket in this conversation. "
+                    "Please share its TCK number."
+                )
+            else:
+                answer = (
+                    "I couldn't find that support ticket in your account. "
+                    "Please check the TCK number."
+                )
+        else:
+            status_label = ticket.status.replace("_", " ")
+            answer = f"Support ticket {ticket.ticket_number} is currently {status_label}."
+        category = "ticket_status"
+    elif intent == "CLARIFY":
+        if is_personal_claim_or_payment_status_request(request.question):
+            answer = (
+                "I can't access verified personal claim or payment records in this chat. "
+                "Please contact support for your status; I can explain the general policy process."
+            )
+            category = "personal_status_unavailable"
+        elif is_underspecified_personal_coverage_question(request.question):
+            answer = (
+                "Which policy type are you asking about (for example, auto, home, or health), "
+                "and what caused the damage (such as collision, fire, or water)? I can explain "
+                "general policy wording, but I can't verify your individual coverage."
+            )
+            category = "clarification_required"
+        else:
+            answer = (
+                "What would you like to know the amount for—a premium, deductible, claim cost, "
+                "or something else? If this is about a specific policy, please share its type "
+                "or relevant details."
+            )
+            category = "clarification_required"
+    elif intent == "DIRECT":
+        try:
+            if is_social_message(request.question):
+                answer = "Thanks! Glad I could help."
+            else:
+                answer = answer_general_question(request.question)
+        except Exception as exc:
+            logger.error(
+                "Direct answer failed category=provider_error error_type=%s "
+                "elapsed_seconds=%.3f",
+                type(exc).__name__,
+                perf_counter() - started,
+            )
+            raise HTTPException(
+                status_code=502,
+                detail="The assistant could not process your message. Your message was saved; please retry.",
+            ) from exc
+        category = "direct"
+    else:
+        try:
             rag_result = get_answer(request.question)
-            answer = str(rag_result.get("answer", ""))
-            sources = rag_result.get("sources", [])
-    except Exception as exc:
-        logger.exception("Chat request failed for conversation %s", conversation.id)
-        raise HTTPException(
-            status_code=502,
-            detail="The assistant could not process your message. Your message was saved; please retry.",
-        ) from exc
+        except Exception as exc:
+            logger.error(
+                "Chat generation failed category=provider_error error_type=%s "
+                "elapsed_seconds=%.3f",
+                type(exc).__name__,
+                perf_counter() - started,
+            )
+            raise HTTPException(
+                status_code=502,
+                detail="The assistant could not process your message. Your message was saved; please retry.",
+            ) from exc
+
+        try:
+            validated_result = RagChatResult.model_validate(rag_result)
+        except ValidationError:
+            logger.warning(
+                "Chat generation completed category=invalid_output elapsed_seconds=%.3f",
+                perf_counter() - started,
+            )
+            answer = (
+                "I couldn't verify a reliable answer from the available policy passages. "
+                "Please clarify the policy type and relevant date, or contact support."
+            )
+            category = "abstain"
+        else:
+            source_ids = [source.id for source in validated_result.sources]
+            if not citations_are_valid(
+                validated_result.answer,
+                source_ids,
+                require_citation=validated_result.status == "ANSWER",
+            ):
+                logger.warning(
+                    "Chat generation completed category=invalid_citation elapsed_seconds=%.3f",
+                    perf_counter() - started,
+                )
+                answer = (
+                    "I couldn't verify a reliable answer from the available policy passages. "
+                    "Please clarify the policy type and relevant date, or contact support."
+                )
+                category = "abstain"
+            else:
+                answer = validated_result.answer
+                sources = [
+                    source.model_dump(exclude_none=True)
+                    for source in validated_result.sources
+                ]
+                category = validated_result.status.casefold()
 
     db.add(ChatMessage(
         conversation_id=conversation.id,
@@ -389,6 +571,11 @@ def chat(request: ChatRequest, db: DbSession, current_user: CurrentUser) -> Chat
     ))
     conversation.updated_at = datetime.now().astimezone()
     db.commit()
+    logger.info(
+        "Chat request completed category=%s elapsed_seconds=%.3f",
+        category,
+        perf_counter() - started,
+    )
     return ChatResponse(
         conversation_id=UUID(conversation.id),
         answer=answer,

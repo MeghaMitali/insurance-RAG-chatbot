@@ -1,0 +1,137 @@
+[
+  {
+    "inputs": {
+      "question": "What does Motor Own Damage Plus cover?"
+    },
+    "outputs": {
+      "expected_answer": "Motor Own Damage Plus covers accidental damage, fire and theft of the vehicle listed in its schedule during active coverage, subject to assessment and exclusions.",
+      "reference_contexts": [
+        "Motor Own Damage Plus covers accidental damage, fire and theft of the vehicle listed in its schedule during active coverage, subject to assessment and exclusions."
+      ],
+      "expected_facts": [
+        "Accidental damage is covered.",
+        "Fire is covered.",
+        "Theft is covered.",
+        "Coverage applies to the vehicle listed in the schedule.",
+        "Coverage must be active.",
+        "Coverage is subject to assessment and exclusions."
+      ],
+      "source_filename": "motor_own_damage_plus.pdf",
+      "expected_status": "ANSWER"
+    },
+    "metadata": {
+      "id": "motor-own-damage-coverage",
+      "category": "direct"
+    }
+  },
+  {
+    "inputs": {
+      "question": "My premium was late, but I paid within the applicable grace period. What's the company fee?"
+    },
+    "outputs": {
+      "expected_answer": "The company fee is INR 0 for a late payment made within the applicable grace period.",
+      "reference_contexts": [
+        "Late payment within an applicable grace period has a company fee of INR 0."
+      ],
+      "expected_facts": [
+        "The company fee is INR 0 when the late payment falls within the applicable grace period."
+      ],
+      "source_filename": "penalities_revival.pdf",
+      "expected_status": "ANSWER"
+    },
+    "metadata": {
+      "id": "late-within-grace",
+      "category": "direct"
+    }
+  },
+  {
+    "inputs": {
+      "question": "The insurer confirmed I paid twice. Will the company charge to refund the extra payment?"
+    },
+    "outputs": {
+      "expected_answer": "The company fee for a verified duplicate-payment refund is INR 0.",
+      "reference_contexts": [
+        "A verified duplicate payment refund has a company fee of INR 0."
+      ],
+      "expected_facts": [
+        "A verified duplicate-payment refund has a company fee of INR 0."
+      ],
+      "source_filename": "penalities_revival.pdf",
+      "expected_status": "ANSWER"
+    },
+    "metadata": {
+      "id": "verified-duplicate-refund",
+      "category": "paraphrase"
+    }
+  },
+  {
+    "inputs": {
+      "question": "My term-policy revival was approved. What am I charged?"
+    },
+    "outputs": {
+      "expected_answer": "There is a one-time administration fee of INR 250 per approved term-policy revival request, plus overdue premiums.",
+      "reference_contexts": [
+        "Approved term-policy revival has a one-time administration fee of INR 250 per revival request, plus overdue premiums."
+      ],
+      "expected_facts": [
+        "The administration fee is INR 250.",
+        "The fee is one-time and applies per approved term-policy revival request.",
+        "Overdue premiums are payable in addition to the fee."
+      ],
+      "source_filename": "penalities_revival.pdf",
+      "expected_status": "ANSWER"
+    },
+    "metadata": {
+      "id": "approved-term-revival",
+      "category": "direct"
+    }
+  },
+  {
+    "inputs": {
+      "question": "My account was debited, but my insurance payment still shows as pending. What will you check, and should I pay again?"
+    },
+    "outputs": {
+      "expected_answer": "The transaction ID and policy ID should be retrieved and ownership verified. After verification, the recorded payment status should be shared and reconciliation initiated. Avoid making another payment while the original debit is unresolved.",
+      "reference_contexts": [
+        "When a member reports a debit but the billing record is pending, retrieve the transaction ID and policy ID and verify ownership.",
+        "Show the recorded state and initiate reconciliation.",
+        "Avoid another payment while the original debit is unresolved."
+      ],
+      "expected_facts": [
+        "Retrieve the transaction ID and policy ID.",
+        "Verify ownership before sharing the recorded payment status.",
+        "Share the recorded state and initiate reconciliation.",
+        "Advise against another payment while the original debit is unresolved."
+      ],
+      "source_filename": "duplicate_debit_refunds.pdf",
+      "expected_status": "ANSWER"
+    },
+    "metadata": {
+      "id": "debit-pending-reconciliation",
+      "category": "multi_fact"
+    }
+  },
+  {
+    "inputs": {
+      "question": "My payment failed just before renewal. Will I be charged a processing fee, and is my coverage still active?"
+    },
+    "outputs": {
+      "expected_answer": "The company charges no failed-payment processing fee. Whether your coverage is still active depends on the product-specific grace-period and coverage rules, which must be reviewed.",
+      "reference_contexts": [
+        "The company charges no failed-payment processing fee.",
+        "A failed payment close to renewal requires review of product-specific grace and coverage rules."
+      ],
+      "expected_facts": [
+        "The failed-payment processing fee is INR 0.",
+        "A failed payment close to renewal requires review of product-specific grace-period and coverage rules.",
+        "The available information does not establish whether coverage is active."
+      ],
+      "source_filename": "duplicate_debit_refunds.pdf",
+      "expected_status": "ANSWER"
+    },
+    "metadata": {
+      "id": "failed-payment-near-renewal",
+      "category": "partial"
+    }
+  }
+]

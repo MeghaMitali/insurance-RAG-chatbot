@@ -84,6 +84,15 @@ class TicketIntake(Base):
     )
 
 
+class TicketConfirmation(Base):
+    __tablename__ = "ticket_confirmations"
+
+    conversation_id: Mapped[str] = mapped_column(
+        ForeignKey("conversations.id", ondelete="CASCADE"), primary_key=True
+    )
+    details: Mapped[str] = mapped_column(Text)
+
+
 class SupportTicket(Base):
     __tablename__ = "support_tickets"
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))

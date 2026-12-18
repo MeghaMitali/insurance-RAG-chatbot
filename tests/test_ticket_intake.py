@@ -12,6 +12,7 @@ from models import (
     Conversation,
     ConversationOwnership,
     SupportTicket,
+    TicketConfirmation,
     TicketIntake,
     User,
 )
@@ -33,6 +34,7 @@ class FakeSession:
         )
         self.ownerships = {self.conversation.id: self.ownership}
         self.pending_intake: TicketIntake | None = None
+        self.pending_confirmation: TicketConfirmation | None = None
         self.ticket: SupportTicket | None = None
         self.messages: list[ChatMessage] = []
         self.refreshed: object | None = None
@@ -42,6 +44,8 @@ class FakeSession:
             return self.conversations.get(key)
         if model is ConversationOwnership:
             return self.ownerships.get(key)
+        if model is TicketConfirmation and self.pending_confirmation is not None:
+            return self.pending_confirmation
         if model is TicketIntake and self.pending_intake is not None:
             return self.pending_intake
         return None
@@ -53,6 +57,8 @@ class FakeSession:
             self.ownerships[instance.conversation_id] = instance
         elif isinstance(instance, TicketIntake):
             self.pending_intake = instance
+        elif isinstance(instance, TicketConfirmation):
+            self.pending_confirmation = instance
         elif isinstance(instance, SupportTicket):
             self.ticket = instance
         elif isinstance(instance, ChatMessage):
@@ -61,6 +67,8 @@ class FakeSession:
     def delete(self, instance: object) -> None:
         if instance is self.pending_intake:
             self.pending_intake = None
+        if instance is self.pending_confirmation:
+            self.pending_confirmation = None
 
     def flush(self) -> None:
         if self.ticket is not None:
@@ -100,19 +108,79 @@ class TicketIntakeTests(unittest.TestCase):
                 db,
                 db.user,
             )
+            self.assertIsNone(db.ticket)
+            self.assertEqual(
+                db.pending_confirmation.details,
+                "My claim has been delayed for two weeks",
+            )
+            self.assertIn("Reply 'confirm'", response.answer)
+            self.assertIsNone(response.ticket_number)
+            created = main.chat(
+                main.ChatRequest(
+                    question="confirm",
+                    conversation_id=conversation_id,
+                ),
+                db,
+                db.user,
+            )
 
         self.assertEqual(prompt.answer, "Please describe the issue.")
         self.assertIsNone(prompt.ticket_number)
         self.assertIsNotNone(db.ticket)
         self.assertIsNone(db.pending_intake)
+        self.assertIsNone(db.pending_confirmation)
         self.assertEqual(db.ticket.details, "My claim has been delayed for two weeks")
-        self.assertEqual(response.ticket_number, db.ticket.ticket_number)
-        self.assertIn(db.ticket.ticket_number, response.answer)
-        self.assertEqual(db.messages[-1].content, response.answer)
+        self.assertEqual(created.ticket_number, db.ticket.ticket_number)
+        self.assertIn(db.ticket.ticket_number, created.answer)
+        self.assertEqual(db.messages[-1].content, created.answer)
+
+    def test_cancellation_after_details_does_not_create_ticket(self) -> None:
+        db = FakeSession()
+        conversation_id = UUID(db.conversation.id)
+        with patch.object(
+            main, "ask_for_issue_description", return_value="Please describe the issue."
+        ):
+            main.chat(
+                main.ChatRequest(
+                    question="I want to raise an issue",
+                    conversation_id=conversation_id,
+                ),
+                db,
+                db.user,
+            )
+            main.chat(
+                main.ChatRequest(
+                    question="My claim was delayed",
+                    conversation_id=conversation_id,
+                ),
+                db,
+                db.user,
+            )
+            canceled = main.chat(
+                main.ChatRequest(
+                    question="cancel",
+                    conversation_id=conversation_id,
+                ),
+                db,
+                db.user,
+            )
+
+        self.assertIsNone(db.ticket)
+        self.assertIsNone(db.pending_intake)
+        self.assertIsNone(db.pending_confirmation)
+        self.assertIn("canceled", canceled.answer)
 
     def test_new_conversation_is_owned_by_authenticated_user(self) -> None:
         db = FakeSession()
-        with patch.object(main, "get_answer", return_value={"answer": "Answer", "sources": []}):
+        with patch.object(
+            main,
+            "get_answer",
+            return_value={
+                "answer": "I couldn't find supporting passages.",
+                "sources": [],
+                "status": "ABSTAIN",
+            },
+        ):
             response = main.chat(
                 main.ChatRequest(question="What does my policy cover?"),
                 db,
